@@ -12,6 +12,9 @@ project(five_in_a_roll CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# 给 clangd / IDE 提供编译参数（消除"未声明标识符"之类的误报）
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 set(FIAR_SOURCES
     src/main.cpp
     src/view.cpp

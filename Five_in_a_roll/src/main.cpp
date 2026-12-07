@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "board.h"
+#include "ai/ai.h"
 #include "view.h"
 
 namespace {
@@ -160,11 +161,10 @@ void ai_move()
 
     if (g_screen != SCR_PLAY || g_turn != g_ai) return;
 
-    /* TODO: 在这里调用你的搜索函数，例如
-     *       m = alphabeta_best(view_cells, g_ai, 3);
-     */
+    /* 调用 AI（实现在 ai/ai.cpp） */
+    m = ai_best_move(view_cells, g_ai);
 
-    if (m.r < 0) {                      /* 还没有算法：占位落子 */
+    if (m.r < 0) {                      /* 兜底：AI 没给点时随便找个空点 */
         for (int r = 0; r < BOARD_N && m.r < 0; ++r)
             for (int c = 0; c < BOARD_N && m.r < 0; ++c)
                 if (view_cells[r][c].state == EMPTY) {

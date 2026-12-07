@@ -1,18 +1,34 @@
+/* ai/ai.cpp —— 五子棋 AI（含迭代加深 / 置换表 / 威胁评估 / 时间预算）
+ *
+ * 与 UI 的接口只有两个函数，见 ai.h：
+ *     move_t ai_best_move(chessboard (*b)[BOARD_N], int ai_side);
+ *     void   ai_set_time_limit(double seconds);
+ *
+ * 内部棋盘约定：AI = 1，PLAYER = -1，空 = 0（与 board.h 的棋子值一致）。
+ */
 #include <limits.h>
 #include <stdio.h>
-#include<stdbool.h>
 #include <string.h>
-/*--------------赋值表-------------------------*/
+#include <time.h>
+
+#include "board.h"
+#include "ai/ai.h"
+
+/*--------------常量-------------------------*/
 #define AI 1
-#define EMPTY 0                             //who
 #define PLAYER (-1)
-#define BOARD_SIZE 15
-#define MAXDEPTH 8
+#define BOARD_SIZE BOARD_N
+
+#undef CAND_MAX
+#define CAND_MAX 240
+
+#define MAXDEPTH 6
 #define WALL 2
-#define CAND_MAX 64
-#define SEARCH 16
-#define WIN_SCORE  100000000
-/* ---------- 分值表------------------------- */          //score为分值
+#define SEARCH 240        /* 不截断候选 */
+#define WIN_SCORE 100000000
+#define TT_BITS 18
+#define TT_SIZE (1 << TT_BITS)
+
 #define S_FIVE         10000000
 #define S_LIVE_FOUR     1000000
 #define S_LIVE_THREE      200000
@@ -21,10 +37,9 @@
 #define S_LIVE_TWO         4000
 #define S_SLEEP_TWO         400
 #define S_ONE                40
-/*----------------------棋盘-------------------*/
-int  board [BOARD_SIZE][BOARD_SIZE];     //row col
 
-int point_val[BOARD_SIZE][BOARD_SIZE];
+/*----------------------棋盘-------------------*/
+static int board[BOARD_SIZE][BOARD_SIZE];
 
 typedef struct VAL_STRUCT {
     int row;
@@ -32,51 +47,79 @@ typedef struct VAL_STRUCT {
     int value;
 } valstruct;
 
-valstruct cand[CAND_MAX];//候选点
-int n = 0;//计数用
-
 /*------------------棋型索引-------------------*/
-typedef enum {                                                     //pattern为棋型
+typedef enum {
     P_NONE = 0, P_ONE, P_SLEEP_TWO, P_LIVE_TWO,
-    P_SLEEP_THREE, P_RUSH_FOUR,P_LIVE_THREE, P_LIVE_FOUR, P_FIVE
+    P_SLEEP_THREE, P_RUSH_FOUR, P_LIVE_THREE, P_LIVE_FOUR, P_FIVE
 } Pat;
 
 static const int PAT_SCORE[] = {
     0,              S_ONE,       S_SLEEP_TWO, S_LIVE_TWO,
-    S_SLEEP_THREE, S_RUSH_FOUR,S_LIVE_THREE, S_LIVE_FOUR, S_FIVE
+    S_SLEEP_THREE, S_RUSH_FOUR, S_LIVE_THREE, S_LIVE_FOUR, S_FIVE
 };
 
-typedef struct { const char *pat; Pat type; } PatEntry;
-/*----------------------------------------------*/
+typedef struct {
+    const char *pat;
+    Pat type;
+    int len;
+} PatEntry;
+
 static const PatEntry PAT[] = {
-    {"11111", P_FIVE},
+    {"11111",  P_FIVE,5},
 
-    {"011110", P_LIVE_FOUR},
+    {"011110", P_LIVE_FOUR,6},
 
-    {"211110", P_RUSH_FOUR}, {"011112", P_RUSH_FOUR},
-    {"11011",  P_RUSH_FOUR}, {"10111",  P_RUSH_FOUR},
-    {"11101",  P_RUSH_FOUR},
+    {"211110", P_RUSH_FOUR,6}, {"011112", P_RUSH_FOUR,6},
+    {"11011",  P_RUSH_FOUR,5}, {"10111",  P_RUSH_FOUR,5},
+    {"11101",  P_RUSH_FOUR,5},
 
-    {"011100", P_LIVE_THREE}, {"001110", P_LIVE_THREE},
-    {"010110", P_LIVE_THREE}, {"011010", P_LIVE_THREE},
+    {"011100", P_LIVE_THREE,6}, {"001110", P_LIVE_THREE,6},
+    {"010110", P_LIVE_THREE,6}, {"011010", P_LIVE_THREE,6},
 
-    {"211100", P_SLEEP_THREE}, {"001112", P_SLEEP_THREE},
-    {"211010", P_SLEEP_THREE}, {"010112", P_SLEEP_THREE},
-    {"210110", P_SLEEP_THREE}, {"011012", P_SLEEP_THREE},
-    {"10011",  P_SLEEP_THREE}, {"11001",  P_SLEEP_THREE},
-    {"10101",  P_SLEEP_THREE},
+    {"211100", P_SLEEP_THREE,6}, {"001112", P_SLEEP_THREE,6},
+    {"211010", P_SLEEP_THREE,6}, {"010112", P_SLEEP_THREE,6},
+    {"210110", P_SLEEP_THREE,6}, {"011012", P_SLEEP_THREE,6},
+    {"10011",  P_SLEEP_THREE,5}, {"11001",  P_SLEEP_THREE,5},
+    {"10101",  P_SLEEP_THREE,5},
 
-    {"0110", P_LIVE_TWO},
+    {"0110",   P_LIVE_TWO,4},
 
-    {"2110", P_SLEEP_TWO}, {"0112", P_SLEEP_TWO}, {"1010", P_SLEEP_TWO},
+    {"2110", P_SLEEP_TWO,4}, {"0112", P_SLEEP_TWO,4},
+    {"1010", P_SLEEP_TWO,4},
 };
-/*----------------------------获取棋盘格子状态--------*/
-int getval(int r, int c)
+
+/*-----------------时间预算-------------------*/
+static clock_t g_deadline = 0;
+static int     g_abort    = 0;
+static double  g_timeLimit = 3600.0;
+
+/*--------------------------置换表----------*/
+struct Zk { unsigned long long ai, player; };
+static struct Zk g_zk[BOARD_SIZE][BOARD_SIZE];
+static unsigned long long g_hash;
+
+typedef struct {
+    unsigned long long key;
+    int depth;
+    int flag;
+    int value;
+} TTEntry;
+
+static TTEntry g_tt[TT_SIZE];
+static int g_zkReady = 0;
+
+void ai_set_time_limit(double seconds)
+{
+    if (seconds > 0.1) g_timeLimit = seconds;
+}
+
+/*----------------------------工具--------*/
+static int getval(int r, int c)
 {
     if (r < 0 || r >= BOARD_SIZE || c < 0 || c >= BOARD_SIZE) return WALL;
     return board[r][c];
 }
-/*----------------------转化为pattern----------------*/
+
 static void lineToStr(const int *L, int who, char *s)
 {
     for (int i = 0; i < 9; ++i)
@@ -84,12 +127,72 @@ static void lineToStr(const int *L, int who, char *s)
     s[9] = '\0';
 }
 
-/* 返回该方向最强的、且“包含中心那子”的棋型 */
+static void zk_init(void)
+{
+    unsigned long long s = 0x9E3779B97F4A7C15ULL;
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        for (int j = 0; j < BOARD_SIZE; j++) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            g_zk[i][j].ai = s;
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            g_zk[i][j].player = s;
+        }
+    }
+    g_zkReady = 1;
+}
+
+static int tt_lookup(int remain, int alpha, int beta, int *out)
+{
+    TTEntry *e = &g_tt[g_hash & (TT_SIZE - 1)];
+
+    if (e->key != g_hash)  return 0;
+    if (e->depth < remain) return 0;
+
+    if (e->flag == 0) { *out = e->value; return 1; }
+    if (e->flag == 1 && e->value <= alpha) { *out = e->value; return 1; }
+    if (e->flag == 2 && e->value >= beta)  { *out = e->value; return 1; }
+    return 0;
+}
+
+static void tt_store(int remain, int alpha0, int beta0, int value)
+{
+    TTEntry *e = &g_tt[g_hash & (TT_SIZE - 1)];
+
+    e->key   = g_hash;
+    e->depth = remain;
+    e->value = value;
+    e->flag  = (value <= alpha0) ? 1 : ((value >= beta0) ? 2 : 0);
+}
+
+static void hash_rebuild(void)
+{
+    g_hash = 0x243F6A8885A308D3ULL;
+    for (int i = 0; i < BOARD_SIZE; i++)
+        for (int j = 0; j < BOARD_SIZE; j++) {
+            if (board[i][j] == AI)     g_hash ^= g_zk[i][j].ai;
+            if (board[i][j] == PLAYER) g_hash ^= g_zk[i][j].player;
+        }
+}
+
+static void hash_place(int row, int col, int side)
+{
+    board[row][col] = side;
+    if (side == AI) g_hash ^= g_zk[row][col].ai;
+    else            g_hash ^= g_zk[row][col].player;
+}
+
+static void hash_remove(int row, int col, int side)
+{
+    if (side == AI) g_hash ^= g_zk[row][col].ai;
+    else            g_hash ^= g_zk[row][col].player;
+    board[row][col] = EMPTY;
+}
+
 static Pat matchBest(const char *s)
 {
-    int n = (int)(sizeof PAT / sizeof PAT[0]);
-    for (int i = 0; i < n; ++i) {
-        int len = (int)strlen(PAT[i].pat);
+    const int patN = (int)(sizeof PAT / sizeof PAT[0]);
+    for (int i = 0; i < patN; ++i) {
+        const int len = PAT[i].len;
         for (int st = 0; st + len <= 9; ++st) {
             if (st > 4 || st + len - 1 < 4) continue;
             if (strncmp(s + st, PAT[i].pat, len) == 0)
@@ -98,37 +201,31 @@ static Pat matchBest(const char *s)
     }
     return P_ONE;
 }
-/*-------------------------邻居剪枝------------------------------------*/
-bool has_neighbour(int board[BOARD_SIZE][BOARD_SIZE], int row, int col) {
-    for (int dr = -2; dr <= 2; dr++) {
+
+static int has_neighbour(int row, int col)
+{
+    for (int dr = -2; dr <= 2; dr++)
         for (int dc = -2; dc <= 2; dc++) {
             if (dr == 0 && dc == 0) continue;
-
-            int nr = row + dr;
-            int nc = col + dc;
-
-            if (nr >= 0 && nr < BOARD_SIZE && nc >= 0 && nc < BOARD_SIZE) {
-                if (board[nr][nc] != EMPTY) {
-                    return true;
-                }
-            }
+            const int nr = row + dr, nc = col + dc;
+            if (nr >= 0 && nr < BOARD_SIZE && nc >= 0 && nc < BOARD_SIZE)
+                if (board[nr][nc] != EMPTY) return 1;
         }
-    }
-    return false;
+    return 0;
 }
-/*-----------------------------估值正--------------------------------*/
-int evaluatepoint(int board[BOARD_SIZE][BOARD_SIZE], int row, int col, int who)
+
+static int evaluatepoint(int row, int col, int who)
 {
     static const int dr[4] = { 0, 1, 1,  1 };
     static const int dc[4] = { 1, 0, 1, -1 };
-    int  L[9], total = 0, nThree = 0, nFour = 0, placed = 0;
+    int L[9], total = 0, nThree = 0, nFour = 0, placed = 0;
     char s[10];
 
     if (row < 0 || row >= BOARD_SIZE || col < 0 || col >= BOARD_SIZE) return 0;
 
     if (board[row][col] == EMPTY) {
-        board[row][col] = who; placed = 1;
-        if (board[row][col] != who) return 0;
+        board[row][col] = who;
+        placed = 1;
     }
 
     for (int d = 0; d < 4; ++d) {
@@ -136,14 +233,13 @@ int evaluatepoint(int board[BOARD_SIZE][BOARD_SIZE], int row, int col, int who)
             L[i + 4] = getval(row + dr[d] * i, col + dc[d] * i);
 
         lineToStr(L, who, s);
-        Pat p = matchBest(s);
+        const Pat p = matchBest(s);
         total += PAT_SCORE[p];
 
         if (p == P_LIVE_THREE || p == P_SLEEP_THREE) ++nThree;
         else if (p == P_RUSH_FOUR)                   ++nFour;
     }
 
-    /* 组合威胁：双三 / 四三 / 双冲四，威力≈活四，再补一份活四的分 */
     if (nThree >= 2 || (nThree >= 1 && nFour >= 1) || nFour >= 2)
         total += S_LIVE_FOUR;
 
@@ -151,71 +247,21 @@ int evaluatepoint(int board[BOARD_SIZE][BOARD_SIZE], int row, int col, int who)
     return total;
 }
 
-/*-------------------------------------------------------------------------*/
-void print_board(int  board[BOARD_SIZE][BOARD_SIZE]) {
-    printf("\n");
-    char player=' ';
-    printf("| 0 ");
-    for (int i = 0; i < 9; i++) {
-        printf("| %d ", i+1);
-    }
-    for (int i = 9; i < BOARD_SIZE; i++) {
-        printf("|%d ", i+1);
-    }
-    printf("|");
-    printf("\n");
-    for (int i = 0; i < BOARD_SIZE+1; i++){
-        printf("+---");
-    }printf("+\n");
-    for(int j=0;j<BOARD_SIZE;j++) {
-        if (j<9) {
-            printf("| %d ",j+1);
-        }
-        else
-            printf("|%d ",j+1);
-        for (int i = 0; i < BOARD_SIZE; i++) {
-            if (board[j][i]==1)
-                 player='x';
-            if (board[j][i]==-1)
-                 player='o';
-            if (board[j][i]==0)
-                 player=' ';
-            printf("| %c ", player);
-
-        }
-        printf("|\n");
-        for (int i = 0; i < BOARD_SIZE+1; i++){
-             printf("+---");
-        }printf("+\n");
-    }
-
-    printf("\n");
-} //打印棋盘
-
-bool is_full(int board[BOARD_SIZE][BOARD_SIZE]) {
-    for (int i=0;i<BOARD_SIZE;i++) {
-        for (int j=0;j<BOARD_SIZE;j++) {
-            if ((board[i][j])==EMPTY)return false;
-        }
-    }
-    return true;
-}
-
-// 修改后的 check_winner
-int check_winner(int who, int row, int col) {
+static int check_winner(int who, int row, int col)
+{
     if (row < 0 || row >= BOARD_SIZE || col < 0 || col >= BOARD_SIZE) return EMPTY;
-    int dr[] = {0, 1, 1, 1};
-    int dc[] = {1, 0, 1, -1};
+    static const int dr[] = {0, 1, 1, 1};
+    static const int dc[] = {1, 0, 1, -1};
 
     for (int d = 0; d < 4; d++) {
         int count = 1;
         for (int i = 1; i <= 4; i++) {
-            int r = row + dr[d] * i, c = col + dc[d] * i;
+            const int r = row + dr[d] * i, c = col + dc[d] * i;
             if (r >= 0 && r < BOARD_SIZE && c >= 0 && c < BOARD_SIZE && board[r][c] == who) count++;
             else break;
         }
         for (int i = 1; i <= 4; i++) {
-            int r = row - dr[d] * i, c = col - dc[d] * i;
+            const int r = row - dr[d] * i, c = col - dc[d] * i;
             if (r >= 0 && r < BOARD_SIZE && c >= 0 && c < BOARD_SIZE && board[r][c] == who) count++;
             else break;
         }
@@ -224,82 +270,176 @@ int check_winner(int who, int row, int col) {
     return EMPTY;
 }
 
-   //int evaluate(int board[BOARD_SIZE][BOARD_SIZE],bool is_max){return 1;}
-/*---------------------------------------*/
 static int makes_five(int r, int c, int side)
 {
     board[r][c] = side;
-    int win = (check_winner(side, r, c) == side);
+    const int win = (check_winner(side, r, c) == side);
     board[r][c] = EMPTY;
     return win;
 }
-/*------------------如果下了判5连-----------------------------------*/
-int side_val(int side) {
-    int sidevalue=0;
-    for (int r=0;r<BOARD_SIZE;r++) {
-        for (int c=0;c<BOARD_SIZE;c++) {
-            if (board[r][c]==side) {
-                sidevalue+=evaluatepoint(board,r,c,side);
-            }
-        }
-    }
+
+static int side_val(int side)
+{
+    int sidevalue = 0;
+    for (int r = 0; r < BOARD_SIZE; r++)
+        for (int c = 0; c < BOARD_SIZE; c++)
+            if (board[r][c] == side)
+                sidevalue += evaluatepoint(r, c, side);
     return sidevalue;
 }
-/*------------------------------全盘打分----------------------*/
-int gen_cand(valstruct *out) {
-    int n = 0;
+
+/*-----------------------威胁评估-------------------*/
+static long long threat_eval(int who)
+{
+    long long s = 0;
+    for (int r = 0; r < BOARD_SIZE; ++r)
+        for (int c = 0; c < BOARD_SIZE; ++c) {
+            if (board[r][c] != EMPTY)        continue;
+            if (!has_neighbour(r, c))        continue;
+
+            /* ① 能直接成五（便宜） */
+            board[r][c] = who;
+            const int win = (check_winner(who, r, c) == who);
+            board[r][c] = EMPTY;
+            if (win) { s += 50000000LL; continue; }
+
+            /* ② 附近同色子 < 2 → 不可能成四，跳过 */
+            int near = 0;
+            for (int dr = -2; dr <= 2; ++dr)
+                for (int dc = -2; dc <= 2; ++dc) {
+                    if (!dr && !dc) continue;
+                    const int rr = r + dr, cc = c + dc;
+                    if (rr < 0 || rr >= BOARD_SIZE || cc < 0 || cc >= BOARD_SIZE) continue;
+                    if (board[rr][cc] == who) ++near;
+                }
+            if (near < 2) continue;
+
+            /* ③ 精算棋型 */
+            const int v = evaluatepoint(r, c, who);
+            if      (v >= S_LIVE_FOUR)  s += 10000000LL;
+            else if (v >= S_RUSH_FOUR)  s +=  1000000LL;
+            else if (v >= S_LIVE_THREE) s +=   100000LL;
+        }
+    return s;
+}
+
+static int eval_board(void)
+{
+    long long v = (long long)side_val(AI) - (long long)side_val(PLAYER) * 11 / 10;
+
+    v += threat_eval(AI);
+    v -= threat_eval(PLAYER) * 12 / 10;
+
+    if (v >  50000000LL) v =  50000000LL;
+    if (v < -50000000LL) v = -50000000LL;
+
+    return (int)v;
+}
+
+/*------------------------------候选生成----------------------*/
+static int gen_cand(valstruct *out)
+{
+    int cnt = 0;
     for (int r = 0; r < BOARD_SIZE; ++r) {
         for (int c = 0; c < BOARD_SIZE; ++c) {
+            if (board[r][c] != EMPTY) continue;
+            if (!has_neighbour(r, c)) continue;
+            if (cnt >= CAND_MAX) break;
 
-            if (board[r][c] != EMPTY)          continue;   /* ① 必须是空点 */
-            if (!has_neighbour(board, r, c))   continue;   /* ② 附近半径 2 内要有子 */
-
-            if (n >= CAND_MAX) break;                      /* ③ 防越界 */
-
-            out[n].row = r;
-            out[n].col = c;
-            int atk = evaluatepoint(board, r, c, AI);
-            int def = evaluatepoint(board, r, c, PLAYER);
-            out[n].value = atk + def * 8 / 10;
-            ++n;
+            out[cnt].row = r;
+            out[cnt].col = c;
+            const int atk = evaluatepoint(r, c, AI);
+            const int def = evaluatepoint(r, c, PLAYER);
+            out[cnt].value = atk + def * 8 / 10;
+            ++cnt;
         }
-        if (n >= CAND_MAX) break;                          /* 外层也要跳，否则继续扫 */
+        if (cnt >= CAND_MAX) break;
     }
 
-    if (n == 0) return 0;//空盘不要扫
+    if (cnt == 0) return 0;
 
-    for (int i = 1; i < n; ++i) {
+    for (int i = 1; i < cnt; ++i) {
         valstruct t = out[i];
         int j = i - 1;
-        while (j >= 0 && out[j].value < t.value) {
-            out[j + 1] = out[j];
-            --j;
-        }
+        while (j >= 0 && out[j].value < t.value) { out[j + 1] = out[j]; --j; }
         out[j + 1] = t;
-    }                                    //排序便于剪枝
-    if (n > SEARCH) n = SEARCH;           //只保留16个点
-    return n;
+    }
+    if (cnt > 16) cnt = 16;
+    return cnt;
 }
-/*------------------------ 返回候选个数 在valstruct *out数组------------------------------*/
 
-int maxmin(int depth, int side, int alpha, int beta) {
-    if (depth == MAXDEPTH)
-        return side_val(AI) - side_val(PLAYER) * 11 / 10;
-    valstruct cand[CAND_MAX];
-    int n = gen_cand(cand);
-    if (n == 0) return 0;
-    int best = (side == AI) ? INT_MIN : INT_MAX;
-    for (int k = 0; k < n; ++k) {
-        int r = cand[k].row;
-        int c = cand[k].col;
-        board[r][c] = side;
-        int val;
-        if (check_winner(side, r, c) == side) {
-            val = (side == AI) ? (WIN_SCORE - depth) : -(WIN_SCORE - depth);
-        } else {
-            val = maxmin(depth + 1, -side, alpha, beta);
+/* ================= VCF：连续冲四取胜 ================= */
+static int five_points(int side, int *fr, int *fc, int max)
+{
+    int cnt = 0;
+    for (int r = 0; r < BOARD_SIZE; ++r)
+        for (int c = 0; c < BOARD_SIZE; ++c) {
+            if (board[r][c] != EMPTY) continue;
+            if (!has_neighbour(r, c)) continue;
+            if (makes_five(r, c, side)) {
+                if (fr) fr[cnt] = r;
+                if (fc) fc[cnt] = c;
+                if (++cnt >= max) return cnt;
+            }
         }
-        board[r][c] = EMPTY;
+    return cnt;
+}
+
+
+/* 只认"做成活四/双四"——这一步必胜，不需要递归证明 */
+static int vcf_root(int *pr, int *pc, int limit)
+{
+    (void)limit;
+    for (int r = 0; r < BOARD_SIZE; ++r)
+        for (int c = 0; c < BOARD_SIZE; ++c) {
+            if (board[r][c] != EMPTY) continue;
+            if (!has_neighbour(r, c)) continue;
+
+            board[r][c] = AI;
+            const int nf = five_points(AI, NULL, NULL, 8);
+            board[r][c] = EMPTY;
+
+            if (nf >= 2) { *pr = r; *pc = c; return 1; }
+        }
+    return 0;
+}
+/*------------------------ 搜索------------------------------*/
+static int g_limit = MAXDEPTH;
+static long g_nodesCount = 0;
+
+static int maxmin(int depth, int side, int alpha, int beta)
+{
+    if (g_abort) return eval_board();
+
+    ++g_nodesCount;
+    if ((g_nodesCount & 1023) == 0 && (clock() - g_deadline) >= 0) g_abort = 1;
+    if (g_abort) return eval_board();
+
+    if (depth >= g_limit) return eval_board();
+
+    const int alpha0 = alpha;
+    const int beta0  = beta;
+    const int remain = g_limit - depth;
+
+    int cached;
+    if (tt_lookup(remain, alpha, beta, &cached)) return cached;
+
+    valstruct cnd[CAND_MAX];
+    const int cnt = gen_cand(cnd);
+    if (cnt == 0) return 0;
+
+    int best = (side == AI) ? INT_MIN : INT_MAX;
+
+    for (int k = 0; k < cnt; ++k) {
+        const int r = cnd[k].row;
+        const int c = cnd[k].col;
+        hash_place(r, c, side);
+        int val;
+        if (check_winner(side, r, c) == side)
+            val = (side == AI) ? (WIN_SCORE - depth) : -(WIN_SCORE - depth);
+        else
+            val = maxmin(depth + 1, -side, alpha, beta);
+        hash_remove(r, c, side);
 
         if (side == AI) {
             if (val > best)   best  = val;
@@ -310,117 +450,124 @@ int maxmin(int depth, int side, int alpha, int beta) {
         }
         if (alpha >= beta) break;
     }
+
+    if (!g_abort) tt_store(remain, alpha0, beta0, best);
     return best;
 }
 
-
-void best_move(int*col,int*row) {
-    *col=-1;
-    *row=-1;
+static void best_move(int *col, int *row)
+{
+    *col = -1;
+    *row = -1;
 
     int stones = 0;
     for (int r = 0; r < BOARD_SIZE; ++r)
         for (int c = 0; c < BOARD_SIZE; ++c)
             if (board[r][c] != EMPTY) ++stones;
 
-    if (stones == 0||board[7][7]==EMPTY) {
+    if (stones == 0) {
         *row = BOARD_SIZE / 2;
         *col = BOARD_SIZE / 2;
         return;
-    }                                                     //开局天元
+    }
+
+    int treedpt;
+    if      (stones <= 8)  treedpt = 4;
+    else if (stones <= 16) treedpt = 6;
+    else                   treedpt = MAXDEPTH;
 
     /* 1) 自己能成五 */
     for (int r = 0; r < BOARD_SIZE; ++r)
         for (int c = 0; c < BOARD_SIZE; ++c)
-            if (board[r][c] == EMPTY && has_neighbour(board, r, c) && makes_five(r, c, AI)) {
+            if (board[r][c] == EMPTY && has_neighbour(r, c) && makes_five(r, c, AI)) {
                 *row = r; *col = c; return;
             }
 
     /* 2) 对手能成五 */
     for (int r = 0; r < BOARD_SIZE; ++r)
         for (int c = 0; c < BOARD_SIZE; ++c)
-            if (board[r][c] == EMPTY && has_neighbour(board, r, c) && makes_five(r, c, PLAYER)) {
+            if (board[r][c] == EMPTY && has_neighbour(r, c) && makes_five(r, c, PLAYER)) {
                 *row = r; *col = c; return;
             }
 
-    valstruct out[CAND_MAX]={0};
+    /* VCF：有没有连续冲四的杀 */
+    {
+        int vr = -1, vc = -1;
+        if (vcf_root(&vr, &vc, 12)) { *row = vr; *col = vc; return; }
+    }
 
+    if (!g_zkReady) zk_init();
+    hash_rebuild();
 
-    int n=gen_cand(out) ;
+    valstruct out[CAND_MAX];
+    memset(out, 0, sizeof(out));
+    const int cnt_cand = gen_cand(out);
 
-    if (n == 0) {
+    if (cnt_cand == 0) {
         for (int r = 0; r < BOARD_SIZE && *row < 0; ++r)
             for (int c = 0; c < BOARD_SIZE; ++c)
                 if (board[r][c] == EMPTY) { *row = r; *col = c; break; }
         return;
     }
 
-    int bestmov=INT_MIN;
+    g_abort      = 0;
+    g_nodesCount = 0;
+    g_deadline   = clock() + (clock_t)(g_timeLimit * CLOCKS_PER_SEC);
 
+    int prevR = -1, prevC = -1;
 
-            for (int cnt=0;cnt<n;cnt++) {
-                int i=out[cnt].row;
-                int j=out[cnt].col;
-                    board[i][j]=AI;
-                    int mov_val=maxmin(1,PLAYER, bestmov,INT_MAX);
-                    board[i][j]=EMPTY;
-                    if (mov_val>bestmov) {
-                        bestmov=mov_val;
-                        *col=j;
-                        *row=i;
-                    }
+    for (int d = 2; d <= treedpt; d += 2) {
+        g_limit = d;
 
+        if (prevR >= 0) {
+            for (int k = 0; k < cnt_cand; ++k) {
+                if (out[k].row == prevR && out[k].col == prevC) {
+                    if (k != 0) { valstruct t = out[0]; out[0] = out[k]; out[k] = t; }
+                    break;
+                }
             }
+        }
 
+        int bestmov = INT_MIN, bestr = -1, bestc = -1;
+        for (int k = 0; k < cnt_cand; k++) {
+            const int i = out[k].row;
+            const int j = out[k].col;
+            hash_place(i, j, AI);
+            const int mov_val = maxmin(1, PLAYER, bestmov, INT_MAX);
+            hash_remove(i, j, AI);
+            if (mov_val > bestmov) { bestmov = mov_val; bestr = i; bestc = j; }
+        }
+
+        if (g_abort) break;          /* 本轮没搜完，保留上一轮结果 */
+
+        if (bestr >= 0) {
+            *row = bestr;
+            *col = bestc;
+            prevR = bestr;
+            prevC = bestc;
+        }
+    }
 }
 
-
-int main() {
-
-print_board(board);
-    printf("ready to start?");
-    char getc;
-    if (scanf("%c",&getc)!=1)return 0;
-    if (getc=='n')return 0;
-    while (1) {
-            int player_row,player_col;
-            int col,row;
-        printf("please tap row and col");
-/*----------------------------check valid----------------------------------*/
-        if (scanf("%d %d",&player_row,&player_col)!=2) {
-            //人为o ai为x
-            while (getchar() != '\n'); // 清空输入缓冲区
-            continue;
+/*------------------------ UI 接口 ------------------------*/
+move_t ai_best_move(chessboard (*b)[BOARD_N], int ai_side)
+{
+    /* 把 UI 棋盘拷进内部棋盘：AI 的子记 1，对手记 -1 */
+    for (int r = 0; r < BOARD_SIZE; ++r)
+        for (int c = 0; c < BOARD_SIZE; ++c) {
+            const int st = b[r][c].state;
+            if (st == EMPTY)            board[r][c] = EMPTY;
+            else if (st == ai_side)     board[r][c] = AI;
+            else                        board[r][c] = PLAYER;
         }
 
-        {
-                int ch;
-                while ((ch = getchar()) != '\n' && ch != EOF);
-        }
+    int col = -1, row = -1;
+    best_move(&col, &row);
 
-        if (player_row < 1 || player_row > BOARD_SIZE || player_col < 1 || player_col > BOARD_SIZE || board[player_row-1][player_col-1] != EMPTY) {
-            printf("invalid1\n");
-            continue;
-        }
-        board[player_row-1][player_col-1]=PLAYER;
-/*--------------------------------------------------------------------------*/
-        print_board(board);
-
-        if (check_winner(PLAYER,player_row-1,player_col-1)==PLAYER){printf("you win\n");return 0;}
-
-        best_move(&col,&row);
-
-        board[row][col]=AI;
-
-        print_board(board);
-
-        printf("ok\n");
-
-        bool l=is_full(board);
-        if (l){printf("equal\n");return 0;}
-        if (check_winner(AI,row,col)==AI){printf("ai win\n");return 0;}
-
-
-    }
-
+    move_t m;
+    m.r = row;
+    m.c = col;
+    if (!board_in(m.r, m.c)) { m.r = -1; m.c = -1; }
+    else if (b[m.r][m.c].state != EMPTY) { m.r = -1; m.c = -1; }   /* 保险：别落在有子的地方 */
+    return m;
 }
